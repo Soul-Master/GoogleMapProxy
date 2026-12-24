@@ -1,5 +1,4 @@
-// Cloudflare ES module. Runtime secrets: PROXY_TOKEN and LIST_CONFIG.
-// LIST_CONFIG is JSON with id, short, name and optional places [{name,lat,lon}].
+// Cloudflare Worker. Set PROXY_TOKEN as a runtime secret (32+ characters).
 const allowedOrigins = new Set([
   'https://voltpath-wang-saphung-ubon.soul-master.chatgpt.site',
   'null', // Local HTML files
@@ -15,98 +14,76 @@ function validPlace(p) {
     (p.lat !== 0 || p.lon !== 0);
 }
 
-function parseConfig(raw) {
-  try {
-    const { id, short, name, places = [] } = JSON.parse(raw);
-    if (typeof id !== 'string' || !validId.test(id)) return null;
-    if (typeof short !== 'string' || !validId.test(short)) return null;
-    if (typeof name !== 'string' || !name.trim()) return null;
-    if (!Array.isArray(places) || places.length > 300 || !places.every(validPlace)) return null;
-    return { id, short, name, places };
-  } catch {
-    return null;
-  }
+async function resolveListId(code, signal) {
+  if (code.length !== 17) return code;
+  const response = await fetch('https://maps.app.goo.gl/' + code, {
+    redirect: 'manual',
+    signal,
+  });
+  await response.body?.cancel();
+  const location = response.headers.get('Location');
+  if (!location || response.status < 300 || response.status >= 400) return null;
+
+  // Extract only a list ID. Never request the redirect target itself.
+  const target = new URL(location);
+  if (target.origin !== 'https://www.google.com' || target.username || target.password) return null;
+  const list = target.pathname.match(/^\/maps\/placelists\/list\/([A-Za-z0-9_-]{10,80})\/?$/);
+  if (list) return list[1];
+  return target.pathname.match(/^\/maps\/.*!11m1!2s([A-Za-z0-9_-]{10,80})(?:!|$)/)?.[1] || null;
 }
 
-// Read data only. The public page format can change.
-function extract(html) {
-  const result = new Map();
-  function add(place) {
-    if (result.size < 300 && validPlace(place)) {
-      result.set(place.lat + ',' + place.lon, place);
-    }
+async function readList(response) {
+  if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > maxBytes) {
+    await response.body?.cancel();
+    throw new Error('Google Maps list unavailable');
   }
-  const jsonScripts = /<script[^>]{0,300}type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  for (const match of html.matchAll(jsonScripts)) {
-    try {
-      const doc = JSON.parse(match[1]);
-      for (const entry of doc.itemListElement || []) {
-        const p = entry.item || entry;
-        if (p.geo?.latitude == null || p.geo.longitude == null) continue;
-        add({ name: p.name, lat: Number(p.geo.latitude), lon: Number(p.geo.longitude) });
-      }
-    } catch {
-      continue;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error('Response too large');
     }
+    text += decoder.decode(value, { stream: true });
   }
-  const marker = /(?:window\.)?APP_INITIALIZATION_STATE\s*=\s*/.exec(html);
-  if (!marker) return [...result.values()];
-  const start = marker.index + marker[0].length;
-  const end = html.indexOf('</script>', start);
-  const block = html.slice(start, end < 0 ? undefined : end);
-  const cut = block.search(/;\s*(?:window\.|var |$)/);
-  try {
-    const state = JSON.parse(cut < 0 ? block : block.slice(0, cut));
-    const raw = state?.[3]?.[6];
-    const model = typeof raw === 'string' ? JSON.parse(raw.replace(/^\)\]\}'\s*/, '')) : raw;
-    const entries = model?.[0]?.[1];
-    if (Array.isArray(entries)) {
-      for (const row of entries.slice(0, 300)) {
-        const place = row?.[2];
-        const coords = place?.[1];
-        if (Array.isArray(coords)) add({ name: place[2], lat: coords[2], lon: coords[3] });
-      }
-    }
-  } catch {
-    // Keep any valid structured data from the page.
-  }
-  return [...result.values()];
+  const payload = (text + decoder.decode()).replace(/^\)\]\}'\s*/, '');
+  return JSON.parse(payload)[0];
 }
 
-async function fetchList(id) {
-  // Only the validated server-side list ID enters the upstream URL.
-  const url = 'https://www.google.com/maps/@16.3738683,102.3526007,10z/data=!4m2!11m1!2s' + id + '?hl=th';
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9500);
-  try {
-    const response = await fetch(url, {
-      redirect: 'manual',
-      headers: { Accept: 'text/html' },
-      signal: controller.signal,
-    });
-    if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('text/html') ||
-        Number(response.headers.get('content-length')) > maxBytes) {
-      await response.body?.cancel();
-      return [];
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let html = '';
-    let size = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel();
-        return [];
-      }
-      html += decoder.decode(value, { stream: true });
-    }
-    return extract(html + decoder.decode());
-  } finally {
-    clearTimeout(timer);
+async function fetchList(code, signal) {
+  const id = await resolveListId(code, signal);
+  if (!id || !validId.test(id)) return null;
+
+  // Public shared-list service used by Maps. Its response format is undocumented.
+  const endpoint = 'https://www.google.com/maps/preview/entitylist/getlist?hl=th&gl=th&pb=!1m1!1s'
+    + id + '!2e2!3e2!4i500!16b1';
+  const response = await fetch(endpoint, {
+    redirect: 'manual',
+    signal,
+    cf: { cacheTtl: 0 },
+  });
+  const list = await readList(response);
+  if (list?.[0]?.[0] !== id || !Array.isArray(list[8])) throw new Error('Unexpected list');
+  const places = new Map();
+  for (const row of list[8]) {
+    const coords = row?.[1]?.[5];
+    const place = { name: row?.[2] || row?.[1]?.[2], lat: coords?.[2], lon: coords?.[3] };
+    if (!validPlace(place)) continue;
+    const key = place.lat.toFixed(7) + ',' + place.lon.toFixed(7);
+    if (!places.has(key)) places.set(key, place);
   }
+  if (list[8].length && !places.size) throw new Error('Missing coordinates');
+  return {
+    source: 'live',
+    list: typeof list[4] === 'string' && list[4].trim() ? list[4] : 'Google Maps',
+    places: [...places.values()],
+    total: list[12] ?? list[8].length,
+  };
 }
 
 export default {
@@ -139,15 +116,16 @@ export default {
     if (!id || !validId.test(id) || url.search !== '?listId=' + id) {
       return reply(400, { error: 'listId only' });
     }
-    const list = parseConfig(env.LIST_CONFIG);
-    if (!list) return reply(503, { error: 'LIST_CONFIG' });
-    if (id !== list.id && id !== list.short) return reply(403, { error: 'list not allowed' });
-
-    const places = await fetchList(list.id).catch(() => []);
-    if (places.length && places.length >= list.places.length) {
-      return reply(200, { source: 'live', list: list.name, places });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const result = await fetchList(id, controller.signal);
+      if (!result) return reply(400, { error: 'Expected a shared Google Maps list' });
+      return reply(200, result);
+    } catch {
+      return reply(controller.signal.aborted ? 504 : 502, { error: 'Google Maps list unavailable' });
+    } finally {
+      clearTimeout(timer);
     }
-    if (list.places.length) return reply(200, { source: 'snapshot', list: list.name, places: list.places });
-    return reply(502, { error: 'list unavailable' });
   },
 };
