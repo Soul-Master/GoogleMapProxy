@@ -1,8 +1,20 @@
-// Cloudflare Worker. Set PROXY_TOKEN as a runtime secret (32+ characters).
-const allowedOrigins = new Set([
-  'https://voltpath-wang-saphung-ubon.soul-master.chatgpt.site',
-  'null', // Local HTML files
-]);
+// Public, credential-free endpoint. Limit bursts per IP within this Worker isolate.
+const windows = new Map();
+function retryAfter(ip) {
+  if (!ip) return 0;
+  const now = Date.now();
+  const current = windows.get(ip);
+  if (!current || current.until <= now) {
+    windows.delete(ip);
+    if (windows.size >= 4096) windows.delete(windows.keys().next().value);
+    windows.set(ip, { count: 1, until: now + 60000 });
+    return 0;
+  }
+  if (current.count >= 10) return Math.ceil((current.until - now) / 1000);
+  current.count++;
+  return 0;
+}
+
 const validId = /^[A-Za-z0-9_-]{10,80}$/;
 const maxBytes = 3 * 1024 * 1024;
 
@@ -87,20 +99,15 @@ async function fetchList(code, signal) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request) {
     const url = new URL(request.url);
-    const origin = request.headers.get('Origin');
     const headers = {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
-      Vary: 'Origin',
+      'Access-Control-Allow-Origin': '*',
     };
     const reply = (status, data) => new Response(data ? JSON.stringify(data) : null, { status, headers });
-    if (origin !== null) {
-      if (!allowedOrigins.has(origin)) return reply(403, { error: 'origin' });
-      headers['Access-Control-Allow-Origin'] = origin;
-    }
     if (url.pathname !== '/list') return reply(404, { error: 'path' });
     if (request.method === 'OPTIONS') {
       headers['Access-Control-Allow-Methods'] = 'GET';
@@ -108,13 +115,14 @@ export default {
       return reply(204);
     }
     if (request.method !== 'GET' || request.body) return reply(405, { error: 'GET only' });
-    if (!env.PROXY_TOKEN || env.PROXY_TOKEN.length < 32) return reply(503, { error: 'PROXY_TOKEN' });
-    if (request.headers.get('Authorization') !== 'Bearer ' + env.PROXY_TOKEN) {
-      return reply(401, { error: 'token' });
-    }
     const id = url.searchParams.get('listId');
     if (!id || !validId.test(id) || url.search !== '?listId=' + id) {
       return reply(400, { error: 'listId only' });
+    }
+    const delay = retryAfter(request.headers.get('CF-Connecting-IP'));
+    if (delay) {
+      headers['Retry-After'] = String(delay);
+      return reply(429, { error: 'Rate limit exceeded' });
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
