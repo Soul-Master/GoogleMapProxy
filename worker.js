@@ -26,6 +26,15 @@ function validPlace(p) {
     (p.lat !== 0 || p.lon !== 0);
 }
 
+function checkGoogle(response) {
+  const redirect = response.headers.get('Location') || '';
+  if (response.status === 429 || response.status === 403 ||
+      /^https:\/\/www\.google\.com\/sorry\//.test(redirect)) {
+    throw new Error('google_challenge');
+  }
+  if (response.status >= 500) throw new Error('google_unavailable');
+}
+
 async function resolveListId(code, signal) {
   if (code.length !== 17) return code;
   const response = await fetch('https://maps.app.goo.gl/' + code, {
@@ -33,6 +42,7 @@ async function resolveListId(code, signal) {
     signal,
   });
   await response.body?.cancel();
+  checkGoogle(response);
   const location = response.headers.get('Location');
   if (!location || response.status < 300 || response.status >= 400) return null;
 
@@ -45,6 +55,7 @@ async function resolveListId(code, signal) {
 }
 
 async function readList(response) {
+  checkGoogle(response);
   if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > maxBytes) {
     await response.body?.cancel();
     throw new Error('Google Maps list unavailable');
@@ -67,9 +78,7 @@ async function readList(response) {
   return JSON.parse(payload)[0];
 }
 
-async function fetchList(code, signal) {
-  const id = await resolveListId(code, signal);
-  if (!id || !validId.test(id)) return null;
+async function fetchList(id, signal) {
 
   // Public shared-list service used by Maps. Its response format is undocumented.
   const endpoint = 'https://www.google.com/maps/preview/entitylist/getlist?hl=th&gl=th&pb=!1m1!1s'
@@ -92,6 +101,7 @@ async function fetchList(code, signal) {
   if (list[8].length && !places.size) throw new Error('Missing coordinates');
   return {
     source: 'live',
+    fetchedAt: Date.now(),
     list: typeof list[4] === 'string' && list[4].trim() ? list[4] : 'Google Maps',
     places: [...places.values()],
     total: list[12] ?? list[8].length,
@@ -99,7 +109,7 @@ async function fetchList(code, signal) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const headers = {
       'Content-Type': 'application/json; charset=utf-8',
@@ -126,12 +136,38 @@ export default {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
+    let cached;
     try {
-      const result = await fetchList(id, controller.signal);
-      if (!result) return reply(400, { error: 'Expected a shared Google Maps list' });
+      const fullId = await resolveListId(id, controller.signal);
+      if (!fullId || !validId.test(fullId)) return reply(400, { error: 'Expected a shared Google Maps list' });
+
+      // Short links for the same list share a cache entry in this Cloudflare location.
+      const key = new Request(url.origin + '/cache/v1/' + fullId);
+      const cache = globalThis.caches?.default;
+      if (cache) {
+        const hit = await cache.match(key).catch(() => null);
+        if (hit) cached = await hit.json().catch(() => null);
+        if (cached && Date.now() - cached.fetchedAt < 300000) {
+          return reply(200, { ...cached, source: 'snapshot', reason: 'recent' });
+        }
+      }
+      const result = await fetchList(fullId, controller.signal);
+      if (cache && ctx) {
+        const copy = Response.json(result, { headers: { 'Cache-Control': 'public, max-age=3600' } });
+        ctx.waitUntil(cache.put(key, copy).catch(() => {}));
+      }
       return reply(200, result);
-    } catch {
-      return reply(controller.signal.aborted ? 504 : 502, { error: 'Google Maps list unavailable' });
+    } catch (error) {
+      const blocked = error.message === 'google_challenge';
+      const timeout = controller.signal.aborted;
+      if (cached && (blocked || timeout || error.message === 'google_unavailable')) {
+        return reply(200, { ...cached, source: 'snapshot', reason: 'upstream' });
+      }
+      if (blocked) {
+        headers['Retry-After'] = '300';
+        return reply(503, { error: 'google_challenge' });
+      }
+      return reply(timeout ? 504 : 502, { error: 'Google Maps list unavailable' });
     } finally {
       clearTimeout(timer);
     }
