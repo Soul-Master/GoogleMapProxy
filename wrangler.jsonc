@@ -1,0 +1,11 @@
+{
+  "name": "evroadtrip",
+  "main": "worker.js",
+  "compatibility_date": "2025-12-01",
+  "d1_databases": [
+    {
+      "binding": "TRIPS",
+      "database_name": "evroadtrip-trips"
+    }
+  ]
+}
