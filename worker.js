@@ -108,6 +108,102 @@ async function fetchList(id, signal) {
   };
 }
 
+const tripHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Cache-Control': 'private, no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
+function tripReply(status, body) {
+  return body ? Response.json(body, { status, headers: tripHeaders }) : new Response(null, { status, headers: tripHeaders });
+}
+
+const hex = bytes => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
+const newKey = () => hex(crypto.getRandomValues(new Uint8Array(32)));
+const keyHash = async key => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))));
+
+function validTrip(t) {
+  const num = (v, min, max) => Number.isFinite(v) && v >= min && v <= max;
+  const opt = (v, min, max) => v == null || num(v, min, max);
+  const str = (v, max) => typeof v === 'string' && v.length <= max;
+  const fields = (v, names) => v && typeof v === 'object' && !Array.isArray(v) &&
+    Object.keys(v).every(k => names.includes(k));
+  if (!fields(t, ['cap','rate','start','speed','departure','rateMode','driveRate','stops']) ||
+      !num(t.cap,1,1000) || !num(t.rate,1,1000) || !num(t.start,0,100) || !num(t.speed,1,500) ||
+      !str(t.departure,5) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(t.departure) ||
+      ![undefined,'plan','average','custom'].includes(t.rateMode) || !opt(t.driveRate,1,100) ||
+      !Array.isArray(t.stops) || t.stops.length < 2 || t.stops.length > 200) return false;
+  return t.stops.every((p,i) =>
+    fields(p,['name','lat','lon','km','source','target','rest','at','actual','after','plug','verified','left']) &&
+    str(p.name,300) && p.name.trim() && (p.source == null || str(p.source,150)) &&
+    opt(p.lat,-90,90) && opt(p.lon,-180,180) && num(p.km,0,50000) &&
+    opt(p.rest,0,10080) && opt(p.target,0,100) && opt(p.actual,0,100) && opt(p.after,0,100) &&
+    (p.verified == null || typeof p.verified === 'boolean') &&
+    ['at','plug','left'].every(k => opt(p[k],0,1e14)) &&
+    (!p.at || !i || t.stops[i-1].at) && (!p.plug || p.at) && (!p.left || p.plug));
+}
+
+async function tripBody(request, removing=false) {
+  if (!/^application\/json(?:;|$)/i.test(request.headers.get('Content-Type') || '')) return null;
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  let size = 0, raw = '';
+  const decoder = new TextDecoder();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > 96000) { await reader.cancel(); return null; }
+    raw += decoder.decode(value, { stream:true });
+  }
+  try {
+    const data = JSON.parse(raw + decoder.decode());
+    if (removing || validTrip(data?.trip)) return data;
+  } catch {}
+  return null;
+}
+
+// Bind a D1 database as TRIPS. No trip listing or account-wide read endpoint.
+async function handleTrips(request, env, path) {
+  const method = request.method;
+  if (method === 'OPTIONS') return tripReply(204);
+  const create = path === '/trips' && method === 'POST';
+  if (!create && (!/^\/trips\/[a-f0-9]{64}$/.test(path) || !['GET','PUT','DELETE'].includes(method)))
+    return tripReply(405, { error:'method' });
+  const db = env.TRIPS;
+  if (!db) return tripReply(503, { error:'Bind a D1 database as TRIPS' });
+  const ip = request.headers.get('CF-Connecting-IP');
+  if (create && ip && retryAfter('trip:' + ip)) return tripReply(429, { error:'rate' });
+  if (create) {
+    const body = await tripBody(request);
+    if (!body) return tripReply(400, { error:'trip' });
+    const id = newKey(), owner = newKey(), view = newKey();
+    await db.prepare('CREATE TABLE IF NOT EXISTS ev_trips (id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL, view_key TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL)').run();
+    await db.prepare('INSERT INTO ev_trips VALUES (?,?,?,1,?)')
+      .bind(id, await keyHash(owner), view, JSON.stringify(body.trip)).run();
+    return tripReply(201, { id, owner, view, revision:1 });
+  }
+  const auth = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get('Authorization') || '');
+  if (!auth) return tripReply(403, { error:'access' });
+  const id = path.slice(7);
+  const row = await db.prepare('SELECT * FROM ev_trips WHERE id=?').bind(id).first();
+  if (!row) return tripReply(404, { error:'missing' });
+  const owner = await keyHash(auth[1]) === row.owner_hash;
+  if (!owner && (method !== 'GET' || auth[1] !== row.view_key)) return tripReply(403, { error:'access' });
+  if (method === 'GET') return tripReply(200, {
+    trip:JSON.parse(row.payload), revision:row.revision, ...(owner ? { view:row.view_key } : {}),
+  });
+  const body = await tripBody(request, method === 'DELETE');
+  if (!body || !Number.isSafeInteger(body.revision)) return tripReply(400, { error:'data' });
+  const result = method === 'DELETE'
+    ? await db.prepare('DELETE FROM ev_trips WHERE id=? AND revision=?').bind(id,body.revision).run()
+    : await db.prepare('UPDATE ev_trips SET payload=?, revision=revision+1 WHERE id=? AND revision=?')
+        .bind(JSON.stringify(body.trip),id,body.revision).run();
+  if (!result.meta.changes) return tripReply(409, { error:'stale' });
+  return tripReply(200, { revision:body.revision+1 });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -118,6 +214,10 @@ export default {
       'Access-Control-Allow-Origin': '*',
     };
     const reply = (status, data) => new Response(data ? JSON.stringify(data) : null, { status, headers });
+    if (url.pathname === '/trips' || url.pathname.startsWith('/trips/')) {
+      try { return await handleTrips(request, env, url.pathname); }
+      catch { return tripReply(503, { error:'Trip storage unavailable' }); }
+    }
     if (url.pathname !== '/list') return reply(404, { error: 'path' });
     if (request.method === 'OPTIONS') {
       headers['Access-Control-Allow-Methods'] = 'GET';
